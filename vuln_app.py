@@ -1,3 +1,6 @@
+# Intentionally vulnerable sample application for testing the TrustMeBro scanner.
+# Contains deliberate security flaws and a safe function (for false-positive testing). Do not use in production.
+
 import sqlite3
 import subprocess
 
