@@ -1,10 +1,12 @@
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Literal
 from urllib.error import URLError
 from urllib.request import urlopen
 from pydantic import BaseModel, Field
@@ -20,14 +22,52 @@ console = Console()
 
 MODEL_NAME = "qwen2.5-coder:14b"
 OLLAMA_HEALTH_URL = "http://127.0.0.1:11434/api/tags"
+DEFAULT_SEMGREP_CONFIGS = ["p/default", "p/owasp-top-ten", "p/security-audit"]
+DEFAULT_EXCLUDES = [
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "test",
+    "tests",
+    "cypress",
+    "*.spec.*",
+    "*.test.*",
+]
+
 
 class VulnerabilityReport(BaseModel):
-    function_name: str
-    is_vulnerable: bool = Field(description="True only if there is a real, exploitable security threat.")
-    cwe_id: str | None = Field(description="E.g., CWE-89, CWE-78, or None if the code is safe.")
-    severity: str = Field(description="CRITICAL, HIGH, MEDIUM, LOW, or NONE")
-    explanation: str = Field(description="Brief explanation of why the code is vulnerable and how it can be exploited.")
-    fixed_version: str | None = Field(description="Fixed version of the entire function, or None.")
+    function_name: str = Field(
+        description="Enclosing function, method, or route handler name, or '<module>' for top-level/template code."
+    )
+    verdict: Literal["VULNERABLE", "NEEDS_REVIEW", "FALSE_POSITIVE"] = Field(
+        description=(
+            "VULNERABLE if clearly exploitable in the provided code; "
+            "NEEDS_REVIEW if safety depends on an unseen external helper/validator not shown in the snippet; "
+            "FALSE_POSITIVE only if demonstrably safe from the visible code."
+        )
+    )
+    cwe_id: str | None = Field(
+        description="Single CWE identifier such as 'CWE-89' or 'CWE-79', or null if FALSE_POSITIVE."
+    )
+    severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"] = Field(
+        description="Independent security severity rating based on real impact, or 'NONE' if FALSE_POSITIVE."
+    )
+    explanation: str = Field(
+        description="Concise technical root-cause analysis and security impact (2-4 sentences, defensive only)."
+    )
+    fixed_version: str | None = Field(
+        description=(
+            "RAW source code only for the fixed function or minimal affected code block. "
+            "Do NOT include markdown fences (```), prose, or '// ... existing code ...' placeholders. "
+            "Set to null if FALSE_POSITIVE."
+        )
+    )
+
+    @property
+    def is_vulnerable(self) -> bool:
+        return self.verdict == "VULNERABLE"
+
 
 class SemgrepFinding(BaseModel):
     rule_id: str
@@ -38,8 +78,10 @@ class SemgrepFinding(BaseModel):
     message: str
     cwe: list[str] = Field(default_factory=list)
     impact: str = "UNKNOWN"
+    likelihood: str = "UNKNOWN"
     confidence: str = "UNKNOWN"
     extra_rules: list[str] = Field(default_factory=list)
+
 
 SEMGREP_SEVERITY_MAP = {
     "ERROR": "HIGH",
@@ -53,6 +95,13 @@ SEVERITY_PRIORITY = {
     "MEDIUM": 2,
     "LOW": 3,
     "NONE": 4,
+}
+
+METADATA_PRIORITY = {
+    "HIGH": 0,
+    "MEDIUM": 1,
+    "LOW": 2,
+    "UNKNOWN": 3,
 }
 
 DEFAULT_ALLOWED_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM"}
@@ -86,18 +135,27 @@ EXTENSION_TO_LEXER = {
     ".c": "c",
     ".cpp": "cpp",
     ".html": "html",
+    ".hbs": "html",
+    ".vue": "html",
     ".sql": "sql",
 }
 
 AI_SYSTEM_PROMPT = """You are a senior Application Security engineer triaging SAST (Semgrep) findings.
-Your job is to verify whether the flagged code contains a real security vulnerability or is a false positive.
+Your job is to classify each finding as VULNERABLE, NEEDS_REVIEW, or FALSE_POSITIVE based strictly on the provided code context.
 
-Rules:
-- Base your decision strictly on the provided code context, not blindly on the Semgrep rule name (Semgrep can misidentify libraries or flag safe patterns).
-- Set is_vulnerable to False and severity to "NONE" if the code is safe or a false positive.
-- For function_name, return the enclosing function/method/handler name, or "<module>" if top-level code.
-- In explanation, clearly explain the root cause and security impact (defensive analysis only).
-- If vulnerable, provide a clean, secure fixed_version of the affected function or code block; otherwise set fixed_version to null.
+Decision rules:
+1. Do NOT blindly trust the Semgrep rule name or hint — verify the actual data flow and library APIs in the code.
+2. NEVER mark a finding as FALSE_POSITIVE just because the code calls an external helper/validator (e.g. `isRedirectAllowed()`, `sanitize()`, `validate()`) whose implementation is NOT visible in the snippet. When safety depends on unseen code, set verdict to "NEEDS_REVIEW" and explain what needs to be verified.
+3. Only set verdict to "FALSE_POSITIVE" (with severity "NONE", cwe_id null, fixed_version null) when the visible code clearly proves the input is hardcoded/constant, safely parameterized, or properly auto-escaped by the framework.
+4. Assign severity independently using this rubric (do NOT anchor on Semgrep's linter severity):
+   - CRITICAL: SQL/NoSQL injection, OS command injection / RCE, authentication/authorization bypass, hardcoded private keys or signing secrets (CWE-798).
+   - HIGH: Stored/reflected XSS in executable context (<script>, innerHTML, unsafe template injection), SSRF, path traversal / arbitrary file read/write, XXE, unsafe deserialization.
+   - MEDIUM: Open redirect (CWE-601), weak cryptography/hashing, CSRF, sensitive info disclosure, unquoted HTML attributes with potentially untrusted data.
+   - LOW: Minor defense-in-depth or hardening issue with low impact.
+   - NONE: Only when verdict is FALSE_POSITIVE.
+5. For function_name, return the enclosing function, method, or route handler name, or "<module>" if top-level or template HTML.
+6. For explanation, write 2-4 concise sentences explaining the technical root cause and defensive impact.
+7. For fixed_version, return ONLY raw, complete, syntactically valid source code for the affected function or minimal code snippet — NO markdown code fences (```), NO explanatory prose, NO truncation. Set to null if verdict is FALSE_POSITIVE.
 """
 
 def log_msg(level: str, message: str) -> None:
@@ -131,24 +189,27 @@ def get_base_dir(target_path: str) -> Path:
     return target.parent if target.is_file() else target
 
 
-def run_semgrep(target_path: str, config: str = "p/security-audit") -> dict:
+def run_semgrep(
+    target_path: str,
+    configs: list[str] | None = None,
+    excludes: list[str] | None = None,
+) -> dict:
     target = Path(target_path).resolve()
     if not target.exists():
         raise FileNotFoundError(f"Target path does not exist: {target}")
 
     work_dir = get_base_dir(target_path)
     scan_target = target.name if target.is_file() else "."
+    active_configs = configs or DEFAULT_SEMGREP_CONFIGS
 
     semgrep_bin = find_semgrep_in_wsl()
-    cmd = [
-        "wsl",
-        semgrep_bin,
-        "scan",
-        "--config",
-        config,
-        "--json",
-        scan_target,
-    ]
+    cmd = ["wsl", semgrep_bin, "scan"]
+    for cfg in active_configs:
+        cmd.extend(["--config", cfg])
+    if target.is_dir() and excludes:
+        for pattern in excludes:
+            cmd.extend(["--exclude", pattern])
+    cmd.extend(["--json", scan_target])
 
     result = subprocess.run(
         cmd,
@@ -172,12 +233,20 @@ def filter_findings(semgrep_data: dict, allowed_severities: set[str] | None = No
 
     for item in semgrep_data.get("results", []):
         extra = item.get("extra", {})
+        metadata = extra.get("metadata", {})
         raw_severity = str(extra.get("severity", "INFO")).upper()
+        impact = str(metadata.get("impact", "UNKNOWN")).upper()
+        likelihood = str(metadata.get("likelihood", "UNKNOWN")).upper()
+        confidence = str(metadata.get("confidence", "UNKNOWN")).upper()
+
         severity = SEMGREP_SEVERITY_MAP.get(raw_severity, raw_severity)
+        # Promote high-impact Semgrep WARNING rules to HIGH so critical OWASP findings rank first
+        if severity == "MEDIUM" and impact == "HIGH" and likelihood in {"HIGH", "MEDIUM"}:
+            severity = "HIGH"
+
         if severity not in allowed:
             continue
 
-        metadata = extra.get("metadata", {})
         raw_cwe = metadata.get("cwe", [])
         if isinstance(raw_cwe, str):
             cwe_list = [raw_cwe]
@@ -195,13 +264,20 @@ def filter_findings(semgrep_data: dict, allowed_severities: set[str] | None = No
                 severity=severity,
                 message=extra.get("message", ""),
                 cwe=cwe_list,
-                impact=str(metadata.get("impact", "UNKNOWN")).upper(),
-                confidence=str(metadata.get("confidence", "UNKNOWN")).upper(),
+                impact=impact,
+                likelihood=likelihood,
+                confidence=confidence,
             )
         )
 
     findings.sort(
-        key=lambda f: (SEVERITY_PRIORITY.get(f.severity, 99), f.file_path, f.start_line)
+        key=lambda f: (
+            SEVERITY_PRIORITY.get(f.severity, 99),
+            METADATA_PRIORITY.get(f.impact, 99),
+            METADATA_PRIORITY.get(f.confidence, 99),
+            f.file_path,
+            f.start_line,
+        )
     )
     return findings
 
@@ -230,7 +306,12 @@ def deduplicate_findings(findings: list[SemgrepFinding]) -> list[SemgrepFinding]
     return list(grouped.values())
 
 
-def extract_code_context(base_dir: Path, finding: SemgrepFinding, context_lines: int = 20) -> str:
+def extract_code_context(
+    base_dir: Path,
+    finding: SemgrepFinding,
+    context_lines: int = 35,
+    header_lines: int = 20,
+) -> str:
     full_path = (base_dir / finding.file_path).resolve()
     if not full_path.is_file():
         raise FileNotFoundError(f"Source file not found: {full_path}")
@@ -243,6 +324,12 @@ def extract_code_context(base_dir: Path, finding: SemgrepFinding, context_lines:
     end = min(len(lines), finding.end_line + context_lines)
 
     snippet: list[str] = []
+    # Include top-of-file imports when the finding is deeper in the file
+    if start > header_lines + 1:
+        for line_num in range(1, min(header_lines, len(lines)) + 1):
+            snippet.append(f"   {line_num:4d} | {lines[line_num - 1]}")
+        snippet.append(f"   ... (lines {header_lines + 1}-{start - 1} omitted) ...")
+
     for line_num in range(start, end + 1):
         marker = ">>>" if finding.start_line <= line_num <= finding.end_line else "   "
         snippet.append(f"{marker}{line_num:4d} | {lines[line_num - 1]}")
@@ -371,6 +458,24 @@ def prompt_stop_ollama(ollama_proc: subprocess.Popen | None) -> None:
     log_msg("INFO", "Ollama server stopped.")
 
 
+def _clean_code_snippet(code: str | None) -> str | None:
+    """Strips accidental markdown code fences or leading prose from LLM code output."""
+    if not code:
+        return None
+    cleaned = code.strip()
+    if not cleaned:
+        return None
+
+    fenced = re.search(r"```[a-zA-Z0-9_-]*\n(.*?)```", cleaned, flags=re.DOTALL)
+    if fenced:
+        return fenced.group(1).strip()
+
+    # Handle unclosed fence if model opened ``` without closing it
+    cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
+    cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+    return cleaned.strip() or None
+
+
 def analyze_with_ai(finding: SemgrepFinding, code_context: str, model: str = MODEL_NAME) -> VulnerabilityReport:
     rules = [finding.rule_id, *finding.extra_rules]
     cwe_info = ", ".join(finding.cwe) if finding.cwe else "None provided"
@@ -378,7 +483,6 @@ def analyze_with_ai(finding: SemgrepFinding, code_context: str, model: str = MOD
     user_prompt = (
         f"File: {finding.file_path}\n"
         f"Flagged lines: {finding.start_line}-{finding.end_line} (marked with >>>)\n"
-        f"Semgrep severity: {finding.severity}\n"
         f"Semgrep rule(s): {', '.join(rules)}\n"
         f"Semgrep CWE hint(s): {cwe_info}\n"
         f"Semgrep message:\n{finding.message}\n\n"
@@ -392,9 +496,23 @@ def analyze_with_ai(finding: SemgrepFinding, code_context: str, model: str = MOD
             {"role": "user", "content": user_prompt},
         ],
         format=VulnerabilityReport.model_json_schema(),
-        options={"temperature": 0},
+        options={
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 1,
+            "seed": 42,
+            "num_ctx": 8192,
+            "num_predict": 2048,
+        },
     )
-    return VulnerabilityReport.model_validate_json(response.message.content)
+    report = VulnerabilityReport.model_validate_json(response.message.content)
+    if report.verdict == "FALSE_POSITIVE":
+        report.severity = "NONE"
+        report.cwe_id = None
+        report.fixed_version = None
+    else:
+        report.fixed_version = _clean_code_snippet(report.fixed_version)
+    return report
 
 
 def display_ai_report(
@@ -406,7 +524,7 @@ def display_ai_report(
     severity = report.severity.upper()
     sev_style = SEVERITY_STYLES.get(severity, "white")
 
-    if not report.is_vulnerable:
+    if report.verdict == "FALSE_POSITIVE":
         title = f"[{index}/{total}] FALSE POSITIVE — {finding.file_path}:{finding.start_line}"
         body = (
             f"[bold]Function:[/bold] {escape(report.function_name)}\n"
@@ -416,10 +534,19 @@ def display_ai_report(
         console.print(Panel(body, title=escape(title), border_style="green"))
         return
 
-    title = f"[{index}/{total}] {severity} — {finding.file_path}:{finding.start_line}"
+    if report.verdict == "NEEDS_REVIEW":
+        title = f"[{index}/{total}] NEEDS REVIEW ({severity}) — {finding.file_path}:{finding.start_line}"
+        verdict_line = "[bold]AI Verdict:[/bold] [cyan]Needs Manual Review (unseen helper/context)[/cyan]\n"
+        border = "cyan"
+    else:
+        title = f"[{index}/{total}] {severity} — {finding.file_path}:{finding.start_line}"
+        verdict_line = ""
+        border = "red" if severity in {"CRITICAL", "HIGH"} else "yellow" if severity == "MEDIUM" else "cyan"
+
     cwe_text = report.cwe_id or "N/A"
     header = (
         f"[bold]Function:[/bold] {escape(report.function_name)}\n"
+        f"{verdict_line}"
         f"[bold]Severity:[/bold] [{sev_style}]{escape(severity)}[/{sev_style}]   "
         f"[bold]CWE:[/bold] [magenta]{escape(cwe_text)}[/magenta]\n\n"
         f"[bold]Explanation:[/bold]\n{escape(report.explanation)}"
@@ -433,13 +560,13 @@ def display_ai_report(
             Syntax(report.fixed_version, lexer, theme="monokai", line_numbers=True)
         )
 
-    border = "red" if severity in {"CRITICAL", "HIGH"} else "yellow" if severity == "MEDIUM" else "cyan"
     console.print(Panel(Group(*renderables), title=escape(title), border_style=border))
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Static vulnerability scanner powered by Semgrep and a local AI model."
+        prog="trustmebro",
+        description="Static vulnerability scanner powered by Semgrep and a local AI model.",
     )
     parser.add_argument(
         "target",
@@ -448,8 +575,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-c",
         "--config",
-        default="p/security-audit",
-        help="Semgrep ruleset/config to use (default: p/security-audit).",
+        action="append",
+        dest="configs",
+        help=(
+            "Semgrep ruleset/config to use. Repeat flag for multiple configs "
+            f"(default: {', '.join(DEFAULT_SEMGREP_CONFIGS)})."
+        ),
     )
     parser.add_argument(
         "-m",
@@ -462,6 +593,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Maximum number of findings to send to AI (useful for large repos).",
+    )
+    parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Include test/spec directories that are excluded by default.",
     )
     parser.add_argument(
         "--no-ai",
@@ -512,9 +648,13 @@ def _save_pdf_report(
 
 def main() -> None:
     args = parse_args()
+    active_configs = args.configs or DEFAULT_SEMGREP_CONFIGS
+    config_label = ", ".join(active_configs)
+    excludes = None if args.include_tests else DEFAULT_EXCLUDES
+
     try:
-        log_msg("INFO", f"Starting Semgrep scan on: {args.target} (config: {args.config})")
-        data = run_semgrep(args.target, config=args.config)
+        log_msg("INFO", f"Starting Semgrep scan on: {args.target} (config: {config_label})")
+        data = run_semgrep(args.target, configs=active_configs, excludes=excludes)
     except (FileNotFoundError, RuntimeError) as exc:
         log_msg("ERROR", str(exc))
         sys.exit(1)
@@ -543,6 +683,7 @@ def main() -> None:
         base_dir = get_base_dir(args.target)
         total = len(to_analyze)
         confirmed = 0
+        needs_review = 0
         false_positives = 0
 
         log_msg("INFO", f"Starting AI triage for {total} finding(s) using model '{args.model}'...")
@@ -564,8 +705,10 @@ def main() -> None:
                     )
                     continue
 
-                if report.is_vulnerable:
+                if report.verdict == "VULNERABLE":
                     confirmed += 1
+                elif report.verdict == "NEEDS_REVIEW":
+                    needs_review += 1
                 else:
                     false_positives += 1
 
@@ -574,13 +717,13 @@ def main() -> None:
 
             log_msg(
                 "INFO",
-                f"AI triage finished: {confirmed} confirmed vulnerable, {false_positives} false positive(s).",
+                f"AI triage finished: {confirmed} vulnerable, {needs_review} needs review, {false_positives} false positive(s).",
             )
         finally:
             if args.pdf:
                 _save_pdf_report(
                     target=args.target,
-                    config=args.config,
+                    config=config_label,
                     model=args.model,
                     raw_count=raw_count,
                     filtered_count=len(filtered),
@@ -592,7 +735,7 @@ def main() -> None:
     elif args.pdf:
         _save_pdf_report(
             target=args.target,
-            config=args.config,
+            config=config_label,
             model=None,
             raw_count=raw_count,
             filtered_count=len(filtered),

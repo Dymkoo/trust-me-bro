@@ -17,6 +17,7 @@ BANNER_COLORS: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {
     "HIGH": ((254, 226, 226), (153, 27, 27)),
     "MEDIUM": ((254, 243, 199), (146, 64, 14)),
     "LOW": ((224, 242, 254), (7, 89, 133)),
+    "REVIEW": ((224, 242, 254), (7, 89, 133)),
     "SAFE": ((220, 252, 231), (22, 101, 52)),
     "ERROR": ((254, 226, 226), (153, 27, 27)),
 }
@@ -158,8 +159,9 @@ def export_pdf_report(
     pdf.set_fill_color(255, 255, 255)
 
     # Scan metadata & summary box
-    confirmed = sum(1 for _, rep in ai_results if rep.is_vulnerable)
-    false_positives = sum(1 for _, rep in ai_results if not rep.is_vulnerable)
+    confirmed = sum(1 for _, rep in ai_results if getattr(rep, "verdict", "VULNERABLE" if rep.is_vulnerable else "FALSE_POSITIVE") == "VULNERABLE")
+    needs_review = sum(1 for _, rep in ai_results if getattr(rep, "verdict", None) == "NEEDS_REVIEW")
+    false_positives = sum(1 for _, rep in ai_results if getattr(rep, "verdict", "VULNERABLE" if rep.is_vulnerable else "FALSE_POSITIVE") == "FALSE_POSITIVE")
     errors_count = len(ai_errors or [])
 
     meta_lines = [
@@ -172,7 +174,10 @@ def export_pdf_report(
         ),
     ]
     if model:
-        ai_summary = f"{len(ai_results)} analyzed — {confirmed} confirmed vulnerable, {false_positives} false positive(s)"
+        ai_summary = (
+            f"{len(ai_results)} analyzed — {confirmed} vulnerable, "
+            f"{needs_review} needs review, {false_positives} false positive(s)"
+        )
         if errors_count:
             ai_summary += f", {errors_count} failed"
         meta_lines.append(("AI Triage Summary:", ai_summary))
@@ -257,12 +262,20 @@ def export_pdf_report(
 
         for idx, (finding, report) in enumerate(ai_results, start=1):
             severity = report.severity.upper()
+            verdict = getattr(
+                report,
+                "verdict",
+                "VULNERABLE" if report.is_vulnerable else "FALSE_POSITIVE",
+            )
             if pdf.get_y() > pdf.h - 55:
                 pdf.add_page()
 
-            if not report.is_vulnerable:
+            if verdict == "FALSE_POSITIVE":
                 bg_rgb, fg_rgb = BANNER_COLORS["SAFE"]
                 card_title = f"[{idx}/{total_ai}] FALSE POSITIVE — {finding.file_path}:{finding.start_line}"
+            elif verdict == "NEEDS_REVIEW":
+                bg_rgb, fg_rgb = BANNER_COLORS["REVIEW"]
+                card_title = f"[{idx}/{total_ai}] NEEDS REVIEW ({severity}) — {finding.file_path}:{finding.start_line}"
             else:
                 bg_rgb, fg_rgb = BANNER_COLORS.get(severity, BANNER_COLORS["LOW"])
                 card_title = f"[{idx}/{total_ai}] {severity} — {finding.file_path}:{finding.start_line}"
@@ -286,7 +299,19 @@ def export_pdf_report(
             pdf.set_font(pdf.sans_family, "", 9)
             pdf.write(5.5, pdf.clean(f"{report.function_name}    "))
 
-            if report.is_vulnerable:
+            if verdict == "FALSE_POSITIVE":
+                pdf.set_font(pdf.sans_family, "B", 9)
+                pdf.write(5.5, "AI Verdict: ")
+                pdf.set_text_color(22, 163, 74)
+                pdf.write(5.5, "Safe / False Positive")
+            else:
+                if verdict == "NEEDS_REVIEW":
+                    pdf.set_font(pdf.sans_family, "B", 9)
+                    pdf.write(5.5, "AI Verdict: ")
+                    pdf.set_text_color(7, 89, 133)
+                    pdf.write(5.5, "Needs Review    ")
+                    pdf.set_text_color(51, 65, 85)
+
                 pdf.set_font(pdf.sans_family, "B", 9)
                 pdf.write(5.5, "Severity: ")
                 pdf.set_text_color(*SEVERITY_RGB.get(severity, (15, 23, 42)))
@@ -296,11 +321,6 @@ def export_pdf_report(
                 pdf.write(5.5, "CWE: ")
                 pdf.set_font(pdf.sans_family, "", 9)
                 pdf.write(5.5, pdf.clean(report.cwe_id or "N/A"))
-            else:
-                pdf.set_font(pdf.sans_family, "B", 9)
-                pdf.write(5.5, "AI Verdict: ")
-                pdf.set_text_color(22, 163, 74)
-                pdf.write(5.5, "Safe / False Positive")
 
             pdf.ln(7)
 
@@ -313,7 +333,7 @@ def export_pdf_report(
             pdf.multi_cell(0, 5, pdf.clean(report.explanation), new_x="LMARGIN", new_y="NEXT")
 
             # Suggested Fix code block
-            if report.is_vulnerable and report.fixed_version:
+            if verdict != "FALSE_POSITIVE" and report.fixed_version:
                 pdf.ln(2)
                 pdf.set_font(pdf.sans_family, "B", 9)
                 pdf.set_text_color(15, 23, 42)

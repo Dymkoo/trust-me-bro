@@ -50,8 +50,9 @@ trustmebro C:\Projects\juice-shop -c p/default --limit 5 --pdf
 | Flag | Description | Default |
 | --- | --- | --- |
 | `target` | Path to a file or directory to scan | *(required)* |
-| `-c`, `--config` | Semgrep ruleset/config | `p/security-audit` |
+| `-c`, `--config` | Semgrep ruleset/config (repeatable) | `p/default`, `p/owasp-top-ten`, `p/security-audit` |
 | `-m`, `--model` | Ollama model for AI triage | `qwen2.5-coder:14b` |
 | `--limit` | Max number of findings sent to AI | unlimited |
+| `--include-tests` | Include test/spec directories (excluded by default) | `false` |
 | `--no-ai` | Run Semgrep only and skip AI analysis | `false` |
 | `--pdf` | Export report to `trustmebro_report_<timestamp>.pdf` | `false` |
