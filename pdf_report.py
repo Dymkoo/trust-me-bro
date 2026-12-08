@@ -8,17 +8,16 @@ SEVERITY_RGB: dict[str, tuple[int, int, int]] = {
     "CRITICAL": (185, 28, 28),
     "HIGH": (220, 38, 38),
     "MEDIUM": (217, 119, 6),
-    "LOW": (2, 132, 199),
-    "NONE": (22, 163, 74),
+    "LOW": (22, 163, 74),
+    "NONE": (8, 145, 178),
 }
 
 BANNER_COLORS: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {
     "CRITICAL": ((254, 226, 226), (153, 27, 27)),
     "HIGH": ((254, 226, 226), (153, 27, 27)),
     "MEDIUM": ((254, 243, 199), (146, 64, 14)),
-    "LOW": ((224, 242, 254), (7, 89, 133)),
-    "REVIEW": ((224, 242, 254), (7, 89, 133)),
-    "SAFE": ((220, 252, 231), (22, 101, 52)),
+    "LOW": ((220, 252, 231), (22, 101, 52)),
+    "SAFE": ((207, 250, 254), (14, 116, 144)),
     "ERROR": ((254, 226, 226), (153, 27, 27)),
 }
 
@@ -170,7 +169,7 @@ def export_pdf_report(
         ("AI Model:", model if model else "Skipped (--no-ai)"),
         (
             "Semgrep Summary:",
-            f"{raw_count} raw, {filtered_count} after severity filter, {len(findings)} unique locations",
+            f"{raw_count} raw vulnerabilities, {filtered_count} after severity filter, {len(findings)} unique locations in code",
         ),
     ]
     if model:
@@ -274,8 +273,8 @@ def export_pdf_report(
                 bg_rgb, fg_rgb = BANNER_COLORS["SAFE"]
                 card_title = f"[{idx}/{total_ai}] FALSE POSITIVE — {finding.file_path}:{finding.start_line}"
             elif verdict == "NEEDS_REVIEW":
-                bg_rgb, fg_rgb = BANNER_COLORS["REVIEW"]
-                card_title = f"[{idx}/{total_ai}] NEEDS REVIEW ({severity}) — {finding.file_path}:{finding.start_line}"
+                bg_rgb, fg_rgb = BANNER_COLORS.get(severity, BANNER_COLORS["LOW"])
+                card_title = f"[{idx}/{total_ai}] {severity} · NEEDS REVIEW — {finding.file_path}:{finding.start_line}"
             else:
                 bg_rgb, fg_rgb = BANNER_COLORS.get(severity, BANNER_COLORS["LOW"])
                 card_title = f"[{idx}/{total_ai}] {severity} — {finding.file_path}:{finding.start_line}"
@@ -302,13 +301,13 @@ def export_pdf_report(
             if verdict == "FALSE_POSITIVE":
                 pdf.set_font(pdf.sans_family, "B", 9)
                 pdf.write(5.5, "AI Verdict: ")
-                pdf.set_text_color(22, 163, 74)
+                pdf.set_text_color(8, 145, 178)
                 pdf.write(5.5, "Safe / False Positive")
             else:
                 if verdict == "NEEDS_REVIEW":
                     pdf.set_font(pdf.sans_family, "B", 9)
                     pdf.write(5.5, "AI Verdict: ")
-                    pdf.set_text_color(7, 89, 133)
+                    pdf.set_text_color(*SEVERITY_RGB.get(severity, (15, 23, 42)))
                     pdf.write(5.5, "Needs Review    ")
                     pdf.set_text_color(51, 65, 85)
 

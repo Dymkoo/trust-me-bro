@@ -54,5 +54,6 @@ trustmebro C:\Projects\juice-shop -c p/default --limit 5 --pdf
 | `-m`, `--model` | Ollama model for AI triage | `qwen2.5-coder:14b` |
 | `--limit` | Max number of findings sent to AI | unlimited |
 | `--include-tests` | Include test/spec directories (excluded by default) | `false` |
+| `--include-low` | Include `LOW` severity findings (excluded by default) | `false` |
 | `--no-ai` | Run Semgrep only and skip AI analysis | `false` |
 | `--pdf` | Export report to `trustmebro_report_<timestamp>.pdf` | `false` |

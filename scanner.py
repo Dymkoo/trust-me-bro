@@ -119,8 +119,8 @@ SEVERITY_STYLES = {
     "CRITICAL": "bold red",
     "HIGH": "red",
     "MEDIUM": "yellow",
-    "LOW": "cyan",
-    "NONE": "green",
+    "LOW": "green",
+    "NONE": "cyan",
 }
 
 EXTENSION_TO_LEXER = {
@@ -240,7 +240,6 @@ def filter_findings(semgrep_data: dict, allowed_severities: set[str] | None = No
         confidence = str(metadata.get("confidence", "UNKNOWN")).upper()
 
         severity = SEMGREP_SEVERITY_MAP.get(raw_severity, raw_severity)
-        # Promote high-impact Semgrep WARNING rules to HIGH so critical OWASP findings rank first
         if severity == "MEDIUM" and impact == "HIGH" and likelihood in {"HIGH", "MEDIUM"}:
             severity = "HIGH"
 
@@ -324,7 +323,6 @@ def extract_code_context(
     end = min(len(lines), finding.end_line + context_lines)
 
     snippet: list[str] = []
-    # Include top-of-file imports when the finding is deeper in the file
     if start > header_lines + 1:
         for line_num in range(1, min(header_lines, len(lines)) + 1):
             snippet.append(f"   {line_num:4d} | {lines[line_num - 1]}")
@@ -394,7 +392,7 @@ def ensure_ollama_running(timeout: float = 15.0) -> subprocess.Popen | None:
             "Ollama is not running and 'ollama' executable was not found in PATH."
         )
 
-    log_msg("INFO", "Ollama is not running. Starting 'ollama serve' in the background...")
+    log_msg("INFO", "Ollama is not running. Starting Ollama server in the background...")
 
     popen_kwargs: dict = {
         "stdin": subprocess.DEVNULL,
@@ -459,7 +457,6 @@ def prompt_stop_ollama(ollama_proc: subprocess.Popen | None) -> None:
 
 
 def _clean_code_snippet(code: str | None) -> str | None:
-    """Strips accidental markdown code fences or leading prose from LLM code output."""
     if not code:
         return None
     cleaned = code.strip()
@@ -470,7 +467,6 @@ def _clean_code_snippet(code: str | None) -> str | None:
     if fenced:
         return fenced.group(1).strip()
 
-    # Handle unclosed fence if model opened ``` without closing it
     cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
     cleaned = re.sub(r"\n?```\s*$", "", cleaned)
     return cleaned.strip() or None
@@ -530,20 +526,22 @@ def display_ai_report(
         title = f"[{index}/{total}] FALSE POSITIVE — {finding.file_path}:{finding.start_line}"
         body = (
             f"[bold]Function:[/bold] {escape(report.function_name)}\n"
-            f"[bold]AI Verdict:[/bold] [green]Safe / False Positive[/green]\n\n"
+            f"[bold]AI Verdict:[/bold] [cyan]Safe / False Positive[/cyan]\n\n"
             f"{escape(report.explanation)}"
         )
-        console.print(Panel(body, title=escape(title), border_style="green"))
+        console.print(Panel(body, title=escape(title), border_style="cyan"))
         return
 
+    border = "red" if severity in {"CRITICAL", "HIGH"} else "yellow" if severity == "MEDIUM" else "green"
+
     if report.verdict == "NEEDS_REVIEW":
-        title = f"[{index}/{total}] NEEDS REVIEW ({severity}) — {finding.file_path}:{finding.start_line}"
-        verdict_line = "[bold]AI Verdict:[/bold] [cyan]Needs Manual Review (unseen helper/context)[/cyan]\n"
-        border = "cyan"
+        title = f"[{index}/{total}] {severity} · NEEDS REVIEW — {finding.file_path}:{finding.start_line}"
+        verdict_line = (
+            f"[bold]AI Verdict:[/bold] [{sev_style}]Needs Manual Review (unseen helper/context)[/{sev_style}]\n"
+        )
     else:
         title = f"[{index}/{total}] {severity} — {finding.file_path}:{finding.start_line}"
         verdict_line = ""
-        border = "red" if severity in {"CRITICAL", "HIGH"} else "yellow" if severity == "MEDIUM" else "cyan"
 
     cwe_text = report.cwe_id or "N/A"
     header = (
@@ -607,6 +605,11 @@ def parse_args() -> argparse.Namespace:
         help="Include test/spec directories that are excluded by default.",
     )
     parser.add_argument(
+        "--include-low",
+        action="store_true",
+        help="Include LOW severity findings (excluded by default).",
+    )
+    parser.add_argument(
         "--no-ai",
         action="store_true",
         help="Run Semgrep only and skip AI analysis.",
@@ -667,11 +670,16 @@ def main() -> None:
         sys.exit(1)
 
     raw_count = len(data.get("results", []))
-    filtered = filter_findings(data)
+    allowed_severities = (
+        DEFAULT_ALLOWED_SEVERITIES | {"LOW"}
+        if args.include_low
+        else DEFAULT_ALLOWED_SEVERITIES
+    )
+    filtered = filter_findings(data, allowed_severities=allowed_severities)
     findings = deduplicate_findings(filtered)
     log_msg(
         "INFO",
-        f"Semgrep finished: {raw_count} raw, {len(filtered)} after severity filter, {len(findings)} unique locations.",
+        f"Semgrep finished: {raw_count} raw vulnerabilities, {len(filtered)} after severity filter, {len(findings)} unique locations in code.",
     )
     display_semgrep_table(findings)
 
