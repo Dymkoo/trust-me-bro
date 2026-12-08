@@ -333,31 +333,42 @@ def export_pdf_report(
             pdf.multi_cell(0, 5, pdf.clean(report.explanation), new_x="LMARGIN", new_y="NEXT")
 
             # Suggested Fix code block
-            if verdict != "FALSE_POSITIVE" and report.fixed_version:
+            if verdict != "FALSE_POSITIVE":
                 pdf.ln(2)
                 pdf.set_font(pdf.sans_family, "B", 9)
                 pdf.set_text_color(15, 23, 42)
                 pdf.cell(0, 5.5, "Suggested Fix:", new_x="LMARGIN", new_y="NEXT")
 
-                code_lines = report.fixed_version.splitlines()
-                numbered_code = "\n".join(
-                    f" {line_no:3d} | {line}" for line_no, line in enumerate(code_lines, start=1)
-                )
-                pdf.set_fill_color(241, 245, 249)
-                pdf.set_draw_color(203, 213, 225)
-                pdf.set_text_color(15, 23, 42)
-                pdf.set_font(pdf.mono_family, "", 8)
-                pdf.multi_cell(
-                    0,
-                    4.8,
-                    pdf.clean(numbered_code, mono=True),
-                    border=1,
-                    fill=True,
-                    padding=2,
-                    new_x="LMARGIN",
-                    new_y="NEXT",
-                )
-                pdf.set_fill_color(255, 255, 255)
+                if report.fixed_version:
+                    code_lines = report.fixed_version.splitlines()
+                    numbered_code = "\n".join(
+                        f" {line_no:3d} | {line}" for line_no, line in enumerate(code_lines, start=1)
+                    )
+                    pdf.set_fill_color(241, 245, 249)
+                    pdf.set_draw_color(203, 213, 225)
+                    pdf.set_text_color(15, 23, 42)
+                    pdf.set_font(pdf.mono_family, "", 8)
+                    pdf.multi_cell(
+                        0,
+                        4.8,
+                        pdf.clean(numbered_code, mono=True),
+                        border=1,
+                        fill=True,
+                        padding=2,
+                        new_x="LMARGIN",
+                        new_y="NEXT",
+                    )
+                    pdf.set_fill_color(255, 255, 255)
+                else:
+                    pdf.set_font(pdf.sans_family, "", 8.5)
+                    pdf.set_text_color(100, 116, 139)
+                    pdf.multi_cell(
+                        0,
+                        5,
+                        "No automated patch provided — manual remediation required (see Explanation above).",
+                        new_x="LMARGIN",
+                        new_y="NEXT",
+                    )
 
             pdf.ln(5)
 

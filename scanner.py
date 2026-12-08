@@ -51,16 +51,18 @@ class VulnerabilityReport(BaseModel):
         description="Single CWE identifier such as 'CWE-89' or 'CWE-79', or null if FALSE_POSITIVE."
     )
     severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"] = Field(
-        description="Independent security severity rating based on real impact, or 'NONE' if FALSE_POSITIVE."
+        description="Must match the Semgrep table severity for VULNERABLE/NEEDS_REVIEW, or 'NONE' if FALSE_POSITIVE."
     )
     explanation: str = Field(
         description="Concise technical root-cause analysis and security impact (2-4 sentences, defensive only)."
     )
     fixed_version: str | None = Field(
         description=(
-            "RAW source code only for the fixed function or minimal affected code block. "
+            "REQUIRED (must NOT be null) when verdict is VULNERABLE. "
+            "RAW source code or config snippet only for the fixed function, template, or config entry "
+            "(e.g., replacing hardcoded secrets with environment variable placeholders). "
             "Do NOT include markdown fences (```), prose, or '// ... existing code ...' placeholders. "
-            "Set to null if FALSE_POSITIVE."
+            "Set to null only if FALSE_POSITIVE (or if NEEDS_REVIEW has no clear patch)."
         )
     )
 
@@ -138,6 +140,9 @@ EXTENSION_TO_LEXER = {
     ".hbs": "html",
     ".vue": "html",
     ".sql": "sql",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
 }
 
 AI_SYSTEM_PROMPT = """You are a senior Application Security engineer triaging SAST (Semgrep) findings.
@@ -147,15 +152,10 @@ Decision rules:
 1. Do NOT blindly trust the Semgrep rule name or hint — verify the actual data flow and library APIs in the code.
 2. NEVER mark a finding as FALSE_POSITIVE just because the code calls an external helper/validator (e.g. `isRedirectAllowed()`, `sanitize()`, `validate()`) whose implementation is NOT visible in the snippet. When safety depends on unseen code, set verdict to "NEEDS_REVIEW" and explain what needs to be verified.
 3. Only set verdict to "FALSE_POSITIVE" (with severity "NONE", cwe_id null, fixed_version null) when the visible code clearly proves the input is hardcoded/constant, safely parameterized, or properly auto-escaped by the framework.
-4. Assign severity independently using this rubric (do NOT anchor on Semgrep's linter severity):
-   - CRITICAL: SQL/NoSQL injection, OS command injection / RCE, authentication/authorization bypass, hardcoded private keys or signing secrets (CWE-798).
-   - HIGH: Stored/reflected XSS in executable context (<script>, innerHTML, unsafe template injection), SSRF, path traversal / arbitrary file read/write, XXE, unsafe deserialization.
-   - MEDIUM: Open redirect (CWE-601), weak cryptography/hashing, CSRF, sensitive info disclosure, unquoted HTML attributes with potentially untrusted data.
-   - LOW: Minor defense-in-depth or hardening issue with low impact.
-   - NONE: Only when verdict is FALSE_POSITIVE.
+4. For severity, keep the exact severity provided by Semgrep when verdict is VULNERABLE or NEEDS_REVIEW, and use "NONE" when verdict is FALSE_POSITIVE.
 5. For function_name, return the enclosing function, method, or route handler name, or "<module>" if top-level or template HTML.
 6. For explanation, write 2-4 concise sentences explaining the technical root cause and defensive impact.
-7. For fixed_version, return ONLY raw, complete, syntactically valid source code for the affected function or minimal code snippet — NO markdown code fences (```), NO explanatory prose, NO truncation. Set to null if verdict is FALSE_POSITIVE.
+7. For fixed_version: when verdict is VULNERABLE, you MUST provide a non-null fix — even for config/YAML/JSON/HTML files (e.g., replace hardcoded secrets with an env var reference such as `process.env.SECRET_NAME` or `${SECRET_NAME}`). Return ONLY raw, complete, syntactically valid code/config — NO markdown code fences (```), NO explanatory prose, NO truncation. Set to null if verdict is FALSE_POSITIVE.
 """
 
 def log_msg(level: str, message: str) -> None:
@@ -483,6 +483,7 @@ def analyze_with_ai(finding: SemgrepFinding, code_context: str, model: str = MOD
     user_prompt = (
         f"File: {finding.file_path}\n"
         f"Flagged lines: {finding.start_line}-{finding.end_line} (marked with >>>)\n"
+        f"Semgrep severity: {finding.severity}\n"
         f"Semgrep rule(s): {', '.join(rules)}\n"
         f"Semgrep CWE hint(s): {cwe_info}\n"
         f"Semgrep message:\n{finding.message}\n\n"
@@ -511,6 +512,7 @@ def analyze_with_ai(finding: SemgrepFinding, code_context: str, model: str = MOD
         report.cwe_id = None
         report.fixed_version = None
     else:
+        report.severity = finding.severity
         report.fixed_version = _clean_code_snippet(report.fixed_version)
     return report
 
@@ -558,6 +560,11 @@ def display_ai_report(
         renderables.append("\n[bold]Suggested Fix:[/bold]")
         renderables.append(
             Syntax(report.fixed_version, lexer, theme="monokai", line_numbers=True)
+        )
+    else:
+        renderables.append(
+            "\n[bold]Suggested Fix:[/bold]\n"
+            "[dim]No automated patch provided — manual remediation required (see Explanation above).[/dim]"
         )
 
     console.print(Panel(Group(*renderables), title=escape(title), border_style=border))
