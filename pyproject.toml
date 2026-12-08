@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trust-me-bro"
+version = "0.1.0"
+description = "Local AI-assisted SAST vulnerability scanner combining Semgrep and Ollama."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic",
+    "ollama",
+    "rich",
+]
+
+[project.scripts]
+trustmebro = "scanner:main"
+
+[tool.setuptools]
+py-modules = ["scanner"]

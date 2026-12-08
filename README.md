@@ -4,20 +4,25 @@
 
 ## Overview
 
-TrustMeBro runs static analysis with Semgrep to quickly locate potential security issues across source code, filters out low-severity noise, and prepares high-signal findings for deeper triage and remediation analysis with a local LLM (`qwen2.5-coder:14b` via Ollama).
+TrustMeBro combines fast static analysis with local LLM verification:
 
-*Status: Work in Progress (Semgrep scan, filtering, and Rich CLI reporting are implemented; local AI triage is next).*
+1. **Semgrep scan** (via WSL on Windows) locates potential security issues across source code.
+2. **Filtering & deduplication** normalizes severities (`HIGH` / `MEDIUM` / `LOW`), drops low-severity noise, and merges overlapping findings on the same line.
+3. **Code context extraction** reads surrounding lines directly from disk (language-agnostic: Python, JS/TS, Java, etc.).
+4. **Local AI triage** sends each finding and its code context to Ollama (`qwen2.5-coder:14b` by default) using Pydantic structured outputs to verify whether it is a real vulnerability or a false positive, explain the root cause, and suggest a fix.
+
+If Ollama is not running, the scanner starts `ollama serve` automatically in the background and prompts whether to stop it when finished.
 
 ## Requirements
 
 - Python 3.10+
 - Windows + WSL with `semgrep` installed (`pipx install semgrep`)
-- [Ollama](https://ollama.com/) with `qwen2.5-coder:14b` (for the AI analysis stage)
+- [Ollama](https://ollama.com/) with a local coding model (default: `ollama pull qwen2.5-coder:14b`)
 
-Install Python dependencies:
+Install the package in editable mode (registers the `trustmebro` CLI command):
 
 ```bash
-pip install -r req.txt
+pip install -e .
 ```
 
 ## Usage
@@ -25,20 +30,27 @@ pip install -r req.txt
 Scan a single file (e.g., the included test target):
 
 ```bash
-python scanner.py vuln_app.py -c p/default
+trustmebro vuln_app.py -c p/default
 ```
 
-Scan an entire directory with a custom Semgrep ruleset:
+Preview Semgrep findings only on a large repo without running AI:
 
 ```bash
-python scanner.py /path/to/project -c p/security-audit
+trustmebro C:\Projects\juice-shop -c p/default --no-ai
 ```
 
-## Roadmap
+Run AI triage on the top N findings (recommended for large repositories):
 
-- [x] Run Semgrep via WSL from Windows and parse JSON output
-- [x] Filter and sort findings by severity (`ERROR` / `WARNING` / `HIGH` / `CRITICAL`)
-- [x] CLI interface (`argparse`) and `rich` findings table
-- [ ] Extract surrounding code context for each finding (language-agnostic)
-- [ ] Local AI triage & fix suggestions via Ollama (`VulnerabilityReport` structured output)
-- [ ] Benchmark against intentionally vulnerable apps (e.g., OWASP Juice Shop)
+```bash
+trustmebro C:\Projects\juice-shop -c p/default --limit 5
+```
+
+### Options
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| `target` | Path to a file or directory to scan | *(required)* |
+| `-c`, `--config` | Semgrep ruleset/config | `p/security-audit` |
+| `-m`, `--model` | Ollama model for AI triage | `qwen2.5-coder:14b` |
+| `--limit` | Max number of findings sent to AI | unlimited |
+| `--no-ai` | Run Semgrep only and skip AI analysis | `false` |
