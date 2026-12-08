@@ -39,10 +39,10 @@ Preview Semgrep findings only on a large repo without running AI:
 trustmebro C:\Projects\juice-shop -c p/default --no-ai
 ```
 
-Run AI triage on the top N findings (recommended for large repositories):
+Run AI triage on the top N findings and export a PDF report:
 
 ```bash
-trustmebro C:\Projects\juice-shop -c p/default --limit 5
+trustmebro C:\Projects\juice-shop -c p/default --limit 5 --pdf
 ```
 
 ### Options
@@ -54,3 +54,4 @@ trustmebro C:\Projects\juice-shop -c p/default --limit 5
 | `-m`, `--model` | Ollama model for AI triage | `qwen2.5-coder:14b` |
 | `--limit` | Max number of findings sent to AI | unlimited |
 | `--no-ai` | Run Semgrep only and skip AI analysis | `false` |
+| `--pdf` | Export report to `trustmebro_report_<timestamp>.pdf` | `false` |

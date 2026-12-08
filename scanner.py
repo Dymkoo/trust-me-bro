@@ -403,7 +403,6 @@ def display_ai_report(
     index: int,
     total: int,
 ) -> None:
-    """Renders a single AI triage report in a Rich Panel."""
     severity = report.severity.upper()
     sev_style = SEVERITY_STYLES.get(severity, "white")
 
@@ -469,7 +468,46 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run Semgrep only and skip AI analysis.",
     )
+    parser.add_argument(
+        "--pdf",
+        action="store_true",
+        help="Save the full scan report to a timestamped PDF file.",
+    )
     return parser.parse_args()
+
+
+def _save_pdf_report(
+    *,
+    target: str,
+    config: str,
+    model: str | None,
+    raw_count: int,
+    filtered_count: int,
+    findings: list[SemgrepFinding],
+    ai_results: list[tuple[SemgrepFinding, VulnerabilityReport]],
+    ai_errors: list[tuple[SemgrepFinding, str]] | None = None,
+) -> None:
+    try:
+        from pdf_report import export_pdf_report
+
+        pdf_path = export_pdf_report(
+            target=target,
+            config=config,
+            model=model,
+            raw_count=raw_count,
+            filtered_count=filtered_count,
+            findings=findings,
+            ai_results=ai_results,
+            ai_errors=ai_errors,
+        )
+        log_msg("INFO", f"PDF report saved to: {pdf_path}")
+    except ModuleNotFoundError as exc:
+        log_msg(
+            "ERROR",
+            f"Missing dependency for PDF export ({exc.name}). Run: pip install -e .",
+        )
+    except Exception as exc:
+        log_msg("ERROR", f"Failed to generate PDF report: {exc}")
 
 
 def main() -> None:
@@ -490,51 +528,77 @@ def main() -> None:
     )
     display_semgrep_table(findings)
 
-    if args.no_ai or not findings:
-        return
+    ai_results: list[tuple[SemgrepFinding, VulnerabilityReport]] = []
+    ai_errors: list[tuple[SemgrepFinding, str]] = []
+    ollama_proc: subprocess.Popen | None = None
 
-    try:
-        ollama_proc = ensure_ollama_running()
-    except RuntimeError as exc:
-        log_msg("ERROR", str(exc))
-        sys.exit(1)
+    if not args.no_ai and findings:
+        try:
+            ollama_proc = ensure_ollama_running()
+        except RuntimeError as exc:
+            log_msg("ERROR", str(exc))
+            sys.exit(1)
 
-    to_analyze = findings[: args.limit] if args.limit and args.limit > 0 else findings
-    base_dir = get_base_dir(args.target)
-    total = len(to_analyze)
-    confirmed = 0
-    false_positives = 0
+        to_analyze = findings[: args.limit] if args.limit and args.limit > 0 else findings
+        base_dir = get_base_dir(args.target)
+        total = len(to_analyze)
+        confirmed = 0
+        false_positives = 0
 
-    log_msg("INFO", f"Starting AI triage for {total} finding(s) using model '{args.model}'...")
+        log_msg("INFO", f"Starting AI triage for {total} finding(s) using model '{args.model}'...")
 
-    try:
-        for idx, finding in enumerate(to_analyze, start=1):
-            try:
-                code_context = extract_code_context(base_dir, finding)
-                with console.status(
-                    f"[bold cyan]AI analyzing ({idx}/{total}) {finding.file_path}:{finding.start_line}...[/bold cyan]"
-                ):
-                    report = analyze_with_ai(finding, code_context, model=args.model)
-            except Exception as exc:
-                log_msg(
-                    "ERROR",
-                    f"AI analysis failed for {finding.file_path}:{finding.start_line}: {exc}",
+        try:
+            for idx, finding in enumerate(to_analyze, start=1):
+                try:
+                    code_context = extract_code_context(base_dir, finding)
+                    with console.status(
+                        f"[bold cyan]AI analyzing ({idx}/{total}) {finding.file_path}:{finding.start_line}...[/bold cyan]"
+                    ):
+                        report = analyze_with_ai(finding, code_context, model=args.model)
+                except Exception as exc:
+                    err_text = str(exc)
+                    ai_errors.append((finding, err_text))
+                    log_msg(
+                        "ERROR",
+                        f"AI analysis failed for {finding.file_path}:{finding.start_line}: {err_text}",
+                    )
+                    continue
+
+                if report.is_vulnerable:
+                    confirmed += 1
+                else:
+                    false_positives += 1
+
+                ai_results.append((finding, report))
+                display_ai_report(finding, report, idx, total)
+
+            log_msg(
+                "INFO",
+                f"AI triage finished: {confirmed} confirmed vulnerable, {false_positives} false positive(s).",
+            )
+        finally:
+            if args.pdf:
+                _save_pdf_report(
+                    target=args.target,
+                    config=args.config,
+                    model=args.model,
+                    raw_count=raw_count,
+                    filtered_count=len(filtered),
+                    findings=findings,
+                    ai_results=ai_results,
+                    ai_errors=ai_errors,
                 )
-                continue
-
-            if report.is_vulnerable:
-                confirmed += 1
-            else:
-                false_positives += 1
-
-            display_ai_report(finding, report, idx, total)
-
-        log_msg(
-            "INFO",
-            f"AI triage finished: {confirmed} confirmed vulnerable, {false_positives} false positive(s).",
+            prompt_stop_ollama(ollama_proc)
+    elif args.pdf:
+        _save_pdf_report(
+            target=args.target,
+            config=args.config,
+            model=None,
+            raw_count=raw_count,
+            filtered_count=len(filtered),
+            findings=findings,
+            ai_results=[],
         )
-    finally:
-        prompt_stop_ollama(ollama_proc)
 
 
 if __name__ == "__main__":

@@ -12,10 +12,11 @@ dependencies = [
     "pydantic",
     "ollama",
     "rich",
+    "fpdf2",
 ]
 
 [project.scripts]
 trustmebro = "scanner:main"
 
 [tool.setuptools]
-py-modules = ["scanner"]
+py-modules = ["scanner", "pdf_report"]
